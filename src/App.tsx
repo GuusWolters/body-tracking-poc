@@ -1,9 +1,54 @@
 import React, {useEffect, useRef} from 'react';
 import Webcam from "react-webcam";
 import {Camera} from "@mediapipe/camera_utils";
-import {POSE_CONNECTIONS, HAND_CONNECTIONS, Holistic, Results} from '@mediapipe/holistic';
+import {POSE_CONNECTIONS, Pose, Results} from '@mediapipe/pose';
 import './App.css';
-import {drawConnectors, drawLandmarks} from '@mediapipe/drawing_utils'
+import {drawConnectors} from '@mediapipe/drawing_utils'
+
+const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
+// Map z to 0 (dichtbij) – 100 (ver weg). Z range is roughly -0.5..0.5
+function zToDepth(z: number): number {
+  const clamped = Math.max(-0.5, Math.min(0.5, z));
+  return Math.round(((clamped + 0.5) / 1.0) * 100);
+}
+
+// Interpolate red (0) → yellow (50) → blue (100)
+function depthToColor(depth: number): string {
+  const t = depth / 100;
+  if (t < 0.5) {
+    const r = 255;
+    const g = Math.round(255 * (t * 2));
+    return `rgb(${r},${g},0)`;
+  } else {
+    const r = Math.round(255 * (1 - (t - 0.5) * 2));
+    const b = Math.round(255 * ((t - 0.5) * 2));
+    return `rgb(${r},0,${b})`;
+  }
+}
+
+function drawDepthLandmarks(
+  ctx: CanvasRenderingContext2D,
+  landmarks: {x: number; y: number; z: number}[] | undefined,
+  w: number, h: number, radius: number
+) {
+  if (!landmarks) return;
+
+  for (const lm of landmarks) {
+    const depth = zToDepth(lm.z);
+    const color = depthToColor(depth);
+    const x = lm.x * w;
+    const y = lm.y * h;
+
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
 
 function App() {
   const webcamRef = useRef<Webcam>(null);
@@ -32,60 +77,34 @@ function App() {
       results.image, 0, 0, canvasElement.width, canvasElement.height);
 
     canvasCtx.globalCompositeOperation = 'source-over';
+
+    // Draw connections first (underneath the depth dots)
     drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS,
-      {color: '#00FF00', lineWidth: 4});
-    drawLandmarks(canvasCtx, results.poseLandmarks,
-      {color: '#FF0000', lineWidth: 2});
-    drawConnectors(canvasCtx, results.leftHandLandmarks, HAND_CONNECTIONS,
-      {color: '#CC0000', lineWidth: 5});
-    drawLandmarks(canvasCtx, results.leftHandLandmarks,
-      {color: '#00FF00', lineWidth: 2});
-    drawConnectors(canvasCtx, results.rightHandLandmarks, HAND_CONNECTIONS,
-      {color: '#00CC00', lineWidth: 5});
-    drawLandmarks(canvasCtx, results.rightHandLandmarks,
-      {color: '#FF0000', lineWidth: 2});
+      {color: '#00FF0066', lineWidth: isMobile ? 2 : 3});
 
-    // Display shoulder depth (z) values
-    const worldLandmarks = (results as any).poseWorldLandmarks;
-    if (worldLandmarks) {
-      const leftShoulder = worldLandmarks[11];
-      const rightShoulder = worldLandmarks[12];
-
-      canvasCtx.font = '20px monospace';
-      canvasCtx.fillStyle = '#FFFFFF';
-      canvasCtx.strokeStyle = '#000000';
-      canvasCtx.lineWidth = 3;
-
-      const lines = [
-        `L Shoulder z: ${leftShoulder.z.toFixed(3)}m`,
-        `R Shoulder z: ${rightShoulder.z.toFixed(3)}m`,
-      ];
-      lines.forEach((text, i) => {
-        canvasCtx.strokeText(text, 10, 30 + i * 28);
-        canvasCtx.fillText(text, 10, 30 + i * 28);
-      });
-    }
+    // Draw depth-colored landmarks
+    const r = isMobile ? 4 : 6;
+    drawDepthLandmarks(canvasCtx, results.poseLandmarks, canvasElement.width, canvasElement.height, r);
 
     canvasCtx.restore();
   }
 
   useEffect(() => {
-    const holistic = new Holistic({
+    const pose = new Pose({
       locateFile: (file: string) => {
-        return `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`;
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
       }
     });
-    holistic.setOptions({
+    pose.setOptions({
       selfieMode: true,
-      modelComplexity: 1,
+      modelComplexity: isMobile ? 0 : 1,
       smoothLandmarks: true,
-      enableSegmentation: true,
-      smoothSegmentation: true,
-      refineFaceLandmarks: false,
+      enableSegmentation: false,
+      smoothSegmentation: false,
       minDetectionConfidence: 0.5,
       minTrackingConfidence: 0.5
     });
-    holistic.onResults(onResults);
+    pose.onResults(onResults);
 
     if (
       typeof webcamRef.current !== "undefined" &&
@@ -95,10 +114,10 @@ function App() {
       const camera = new Camera(webcamRef.current.video, {
         onFrame: async () => {
           if (!webcamRef.current?.video) return
-          await holistic.send({image: webcamRef.current.video});
+          await pose.send({image: webcamRef.current.video});
         },
-        width: 640,
-        height: 480,
+        width: isMobile ? 480 : 640,
+        height: isMobile ? 360 : 480,
       });
       camera.start();
     }
@@ -107,32 +126,9 @@ function App() {
     <div className="App">
       <Webcam
         ref={webcamRef}
-        style={{
-          position: "absolute",
-          marginLeft: "auto",
-          marginRight: "auto",
-          left: 0,
-          right: 0,
-          textAlign: "center",
-          zIndex: 9,
-          width: 1200,
-          height: 800,
-        }}
+        videoConstraints={{facingMode: 'user'}}
       />
-      <canvas
-        ref={canvasRef}
-        style={{
-          position: "absolute",
-          marginLeft: "auto",
-          marginRight: "auto",
-          left: 0,
-          right: 0,
-          textAlign: "center",
-          zIndex: 9,
-          width: 1200,
-          height: 800,
-        }}
-      />
+      <canvas ref={canvasRef} />
     </div>
   );
 }
