@@ -1,100 +1,277 @@
-import React, {useEffect, useRef} from 'react';
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import Webcam from "react-webcam";
-import {Camera} from "@mediapipe/camera_utils";
-import {POSE_CONNECTIONS, Pose, Results} from '@mediapipe/pose';
-import './App.css';
-import {drawConnectors} from '@mediapipe/drawing_utils'
+import { Camera } from "@mediapipe/camera_utils";
+import {
+  POSE_CONNECTIONS,
+  Pose,
+  Results,
+  NormalizedLandmark,
+} from "@mediapipe/pose";
+import "./App.css";
+import { drawConnectors } from "@mediapipe/drawing_utils";
+import { drawDepthLandmarks } from "./utils/depthVisualization";
+import {
+  calculateAverage,
+  calculateArmElevationAngleInDegrees,
+  calculateTorsoMetrics,
+} from "./utils/compensationDetectionUtils";
+import type {
+  ShoulderCompensationEvent,
+  ShoulderSide,
+} from "./types/compensationDetectionTypes";
+import { isLandmarkVisible } from "./utils/landmarkUtils";
+import { detectShoulderCompensationForFrame } from "./utils/compensationDetectionUtils";
 
 const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
-// Map z to 0 (dichtbij) – 100 (ver weg). Z range is roughly -0.5..0.5
-function zToDepth(z: number): number {
-  const clamped = Math.max(-0.5, Math.min(0.5, z));
-  return Math.round(((clamped + 0.5) / 1.0) * 100);
-}
+// ─── Compensation detection constants ────────────────────────────────────────
 
-// Interpolate red (0) → yellow (50) → blue (100)
-function depthToColor(depth: number): string {
-  const t = depth / 100;
-  if (t < 0.5) {
-    const r = 255;
-    const g = Math.round(255 * (t * 2));
-    return `rgb(${r},${g},0)`;
-  } else {
-    const r = Math.round(255 * (1 - (t - 0.5) * 2));
-    const b = Math.round(255 * ((t - 0.5) * 2));
-    return `rgb(${r},0,${b})`;
-  }
-}
+// How much a shoulder must rise above its calibrated resting position
+// (normalised by torso height) to be flagged as compensation.
+const ELEVATION_DELTA_THRESHOLD = 0.08;
 
-function drawDepthLandmarks(
-  ctx: CanvasRenderingContext2D,
-  landmarks: {x: number; y: number; z: number}[] | undefined,
-  w: number, h: number, radius: number
-) {
-  if (!landmarks) return;
+// Arm elevation angle (degrees from resting-at-side) above which shoulder
+// shrugging is expected and should NOT be flagged as compensation.
+const ARM_ELEVATION_GATE_DEG = 70;
 
-  for (const lm of landmarks) {
-    const depth = zToDepth(lm.z);
-    const color = depthToColor(depth);
-    const x = lm.x * w;
-    const y = lm.y * h;
+// Minimum duration for an event to be recorded (filters noise blips).
+const MIN_EVENT_DURATION_S = 0.5;
 
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, 2 * Math.PI);
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.strokeStyle = '#000';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-}
+// Frames to hold in the rolling-vote smoothing buffer per side.
+const SMOOTHING_FRAMES = 8;
+
+// How many frames to collect for the baseline (at ~30 fps ≈ 3 seconds).
+const CALIBRATION_FRAMES = 90;
+
+// ─── Geometry helpers ─────────────────────────────────────────────────────────
+
+// ─── Component ───────────────────────────────────────────────────────────────
 
 function App() {
   const webcamRef = useRef<Webcam>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const onResults = (results: Results) => {
-    if (!webcamRef.current?.video || !canvasRef.current) return
-    const videoWidth = webcamRef.current.video.videoWidth;
-    const videoHeight = webcamRef.current.video.videoHeight;
-    canvasRef.current.width = videoWidth;
-    canvasRef.current.height = videoHeight;
+  // ── Detection state (all in refs to avoid stale closures in onResults) ────
 
-    const canvasElement = canvasRef.current;
-    const canvasCtx = canvasElement.getContext("2d");
-    if (canvasCtx == null) throw new Error('Could not get context');
-    canvasCtx.save();
-    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+  // Calibration
+  const calibFramesRef = useRef<{ lElev: number; rElev: number }[]>([]);
+  const baselineRef = useRef<{
+    leftElevNorm: number;
+    rightElevNorm: number;
+  } | null>(null);
+  const isCalibrated = useRef(false);
+  const sessionStartMs = useRef<number>(0);
 
-    // Only overwrite existing pixels.
-    canvasCtx.globalCompositeOperation = 'source-in';
-    canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+  // Per-side smoothing buffers (boolean → number 0/1 for avg)
+  const leftCompensationBuffer = useRef<number[]>([]);
+  const rightCompensationBuffer = useRef<number[]>([]);
 
-    // Only overwrite missing pixels.
-    canvasCtx.globalCompositeOperation = 'destination-atop';
-    canvasCtx.drawImage(
-      results.image, 0, 0, canvasElement.width, canvasElement.height);
+  // Ongoing events
+  const activeLeftShoulderCompensationEvent =
+    useRef<ShoulderCompensationEvent | null>(null);
 
-    canvasCtx.globalCompositeOperation = 'source-over';
+  const activeRightShoulderCompensationEvent =
+    useRef<ShoulderCompensationEvent | null>(null);
 
-    // Draw connections first (underneath the depth dots)
-    drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS,
-      {color: '#00FF0066', lineWidth: isMobile ? 2 : 3});
+  const eventsRef = useRef<ShoulderCompensationEvent[]>([]);
 
-    // Draw depth-colored landmarks
+  // ── React display state ───────────────────────────────────────────────────
+  const [calibrated, setCalibrated] = useState(false);
+  const [leftComp, setLeftComp] = useState(false);
+  const [rightComp, setRightComp] = useState(false);
+  const [eventCount, setEventCount] = useState(0);
+
+  // Keep setState refs stable so onResults never closes over stale setters
+  const setLeftCompRef = useRef(setLeftComp);
+  const setRightCompRef = useRef(setRightComp);
+  const setCalibratedRef = useRef(setCalibrated);
+  const setEventCountRef = useRef(setEventCount);
+  useEffect(() => {
+    setLeftCompRef.current = setLeftComp;
+    setRightCompRef.current = setRightComp;
+    setCalibratedRef.current = setCalibrated;
+    setEventCountRef.current = setEventCount;
+  });
+
+  // ── onResults ─────────────────────────────────────────────────────────────
+
+  const onResults = useCallback((results: Results) => {
+    const video = webcamRef.current?.video;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    canvas.width = w;
+    canvas.height = h;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = "source-in";
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = "destination-atop";
+    ctx.drawImage(results.image, 0, 0, w, h);
+
+    ctx.globalCompositeOperation = "source-over";
+
+    drawConnectors(ctx, results.poseLandmarks, POSE_CONNECTIONS, {
+      color: "#00FF0066",
+      lineWidth: isMobile ? 2 : 3,
+    });
+
     const r = isMobile ? 4 : 6;
-    drawDepthLandmarks(canvasCtx, results.poseLandmarks, canvasElement.width, canvasElement.height, r);
+    drawDepthLandmarks(ctx, results.poseLandmarks, w, h, r);
 
-    canvasCtx.restore();
-  }
+    ctx.restore();
+
+    // ── Compensation detection ───────────────────────────────────────────
+    if (!results.poseLandmarks) return;
+    const poseLandmarks = results.poseLandmarks;
+
+    const leftShoulder = poseLandmarks[11];
+    const rightShoulder = poseLandmarks[12];
+
+    const leftElbow = poseLandmarks[13];
+    const rightElbow = poseLandmarks[14];
+
+    const leftHip = poseLandmarks[23];
+    const rightHip = poseLandmarks[24];
+
+    // Need shoulders + hips visible for reliable torso measurement
+    if (
+      !isLandmarkVisible(leftShoulder) ||
+      !isLandmarkVisible(rightShoulder) ||
+      !isLandmarkVisible(leftHip) ||
+      !isLandmarkVisible(rightHip)
+    )
+      return;
+
+    const { hipCenterY, torsoHeight } = calculateTorsoMetrics(
+      leftShoulder,
+      rightShoulder,
+      leftHip,
+      rightHip,
+    );
+    if (torsoHeight < 0.01) return;
+
+    const leftShoulderElevationNormalized =
+      (leftShoulder.y - hipCenterY) / torsoHeight;
+
+    const rightShoulderElevationNormalized =
+      (rightShoulder.y - hipCenterY) / torsoHeight;
+
+    // ── Phase 1: Calibration ─────────────────────────────────────────────
+    if (!isCalibrated.current) {
+      calibFramesRef.current.push({
+        lElev: leftShoulderElevationNormalized,
+        rElev: rightShoulderElevationNormalized,
+      });
+
+      if (calibFramesRef.current.length >= CALIBRATION_FRAMES) {
+        const s = calibFramesRef.current;
+        baselineRef.current = {
+          leftElevNorm: calculateAverage(s.map((f) => f.lElev)),
+          rightElevNorm: calculateAverage(s.map((f) => f.rElev)),
+        };
+        isCalibrated.current = true;
+        sessionStartMs.current = performance.now();
+        leftCompensationBuffer.current = [];
+        rightCompensationBuffer.current = [];
+        setCalibratedRef.current(true);
+        console.log("Shoulder baseline captured:", baselineRef.current);
+      }
+      return; // don't detect until calibrated
+    }
+
+    // ── Phase 2: Detection ───────────────────────────────────────────────
+    const baseline = baselineRef.current!;
+    const now = (performance.now() - sessionStartMs.current) / 1000;
+
+    // Arm elevation angles — null if elbow not visible
+    const leftArmAngle = calculateArmElevationAngleInDegrees(
+      leftShoulder,
+      leftElbow,
+    );
+    const rightArmAngle = calculateArmElevationAngleInDegrees(
+      rightShoulder,
+      rightElbow,
+    );
+
+    // Per-side raw compensation signal
+    const { leftCompensating, rightCompensating } =
+      detectShoulderCompensationForFrame({
+        leftShoulder,
+        rightShoulder,
+        leftElbow,
+        rightElbow,
+        hipCenterY,
+        torsoHeight,
+        baseline,
+      });
+
+    // Smooth with rolling buffer
+    leftCompensationBuffer.current.push(leftCompensating ? 1 : 0);
+    rightCompensationBuffer.current.push(rightCompensating ? 1 : 0);
+    if (leftCompensationBuffer.current.length > SMOOTHING_FRAMES)
+      leftCompensationBuffer.current.shift();
+    if (rightCompensationBuffer.current.length > SMOOTHING_FRAMES)
+      rightCompensationBuffer.current.shift();
+
+    // Stable signal: majority vote (> 50% of frames in buffer = compensating)
+    const lStable = calculateAverage(leftCompensationBuffer.current) > 0.5;
+    const rStable = calculateAverage(rightCompensationBuffer.current) > 0.5;
+
+    setLeftCompRef.current(lStable);
+    setRightCompRef.current(rStable);
+
+    // ── Event logging ────────────────────────────────────────────────────
+
+    function updateEvent(
+      stable: boolean,
+      ongoing: React.MutableRefObject<ShoulderCompensationEvent | null>,
+      side: ShoulderSide,
+    ) {
+      if (stable) {
+        if (!ongoing.current) {
+          ongoing.current = {
+            side,
+            startTimeInSeconds: now,
+            endTimeInSeconds: now,
+          };
+        } else {
+          ongoing.current.endTimeInSeconds = now;
+        }
+      } else {
+        if (ongoing.current) {
+          const dur =
+            ongoing.current.endTimeInSeconds -
+            ongoing.current.startTimeInSeconds;
+          if (dur >= MIN_EVENT_DURATION_S) {
+            eventsRef.current.push({ ...ongoing.current });
+            setEventCountRef.current(eventsRef.current.length);
+          }
+          ongoing.current = null;
+        }
+      }
+    }
+
+    updateEvent(lStable, activeLeftShoulderCompensationEvent, "left");
+    updateEvent(rStable, activeRightShoulderCompensationEvent, "right");
+  }, []); // stable — everything accessed via refs
+
+  // ── Pose + Camera setup ───────────────────────────────────────────────────
 
   useEffect(() => {
     const pose = new Pose({
-      locateFile: (file: string) => {
-        return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
-      }
+      locateFile: (file: string) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`,
     });
+
     pose.setOptions({
       selfieMode: true,
       modelComplexity: isMobile ? 0 : 1,
@@ -102,35 +279,96 @@ function App() {
       enableSegmentation: false,
       smoothSegmentation: false,
       minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5
+      minTrackingConfidence: 0.5,
     });
+
     pose.onResults(onResults);
 
-    if (
-      typeof webcamRef.current !== "undefined" &&
-      webcamRef.current !== null
-    ) {
-      if (!webcamRef.current?.video) return
+    if (webcamRef.current?.video) {
       const camera = new Camera(webcamRef.current.video, {
         onFrame: async () => {
-          if (!webcamRef.current?.video) return
-          await pose.send({image: webcamRef.current.video});
+          if (!webcamRef.current?.video) return;
+          await pose.send({ image: webcamRef.current.video });
         },
         width: isMobile ? 480 : 640,
         height: isMobile ? 360 : 480,
       });
       camera.start();
     }
-  }, [])
+  }, [onResults]);
+
+  // ── Expose events via console for now ────────────────────────────────────
+
+  const logEvents = () => {
+    console.log("Shoulder Compensation Events:", eventsRef.current);
+  };
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Render
+  // ─────────────────────────────────────────────────────────────────────────
+
   return (
     <div className="App">
-      <Webcam
-        ref={webcamRef}
-        videoConstraints={{facingMode: 'user'}}
-      />
+      <Webcam ref={webcamRef} videoConstraints={{ facingMode: "user" }} />
       <canvas ref={canvasRef} />
+
+      {/* ── Status overlay ── */}
+      <div style={ui.overlay}>
+        {!calibrated ? (
+          <div style={ui.pill("#64748b")}>
+            Calibrating… stand with arms at sides
+          </div>
+        ) : (
+          <div style={ui.row}>
+            <div style={ui.pill(leftComp ? "#f59e0b" : "#22c55e")}>
+              {leftComp ? "⚠ Left Shoulder" : "✓ Left OK"}
+            </div>
+            <div style={ui.pill(rightComp ? "#f59e0b" : "#22c55e")}>
+              {rightComp ? "⚠ Right Shoulder" : "✓ Right OK"}
+            </div>
+            <div style={ui.pill("#334155")} onClick={logEvents}>
+              {eventCount} event{eventCount !== 1 ? "s" : ""}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
+
+// ─── Minimal inline UI styles ─────────────────────────────────────────────────
+
+const ui = {
+  overlay: {
+    position: "fixed" as const,
+    bottom: 24,
+    left: "50%",
+    transform: "translateX(-50%)",
+    zIndex: 10,
+    display: "flex",
+    flexDirection: "column" as const,
+    alignItems: "center",
+    gap: 8,
+    pointerEvents: "none" as const,
+  },
+  row: {
+    display: "flex",
+    gap: 8,
+    pointerEvents: "auto" as const,
+  },
+  pill: (color: string): React.CSSProperties => ({
+    background: color,
+    color: "#fff",
+    fontFamily: "system-ui, sans-serif",
+    fontSize: 13,
+    fontWeight: 600,
+    padding: "7px 14px",
+    borderRadius: 99,
+    whiteSpace: "nowrap",
+    cursor: "default",
+    boxShadow: "0 2px 8px rgba(0,0,0,0.35)",
+    userSelect: "none",
+  }),
+};
 
 export default App;
