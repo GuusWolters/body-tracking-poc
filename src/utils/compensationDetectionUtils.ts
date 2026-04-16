@@ -89,7 +89,10 @@ export function detectShoulderCompensationForFrame({
   rightElbow: NormalizedLandmark;
   hipCenterY: number;
   torsoHeight: number;
-  baseline: { leftElevNorm: number; rightElevNorm: number };
+  baseline: {
+    leftShoulderElevationNormalized: number;
+    rightShoulderElevationNormalized: number;
+  };
 }) {
   const leftArmAngle = calculateArmElevationAngleInDegrees(
     leftShoulder,
@@ -104,7 +107,7 @@ export function detectShoulderCompensationForFrame({
     leftShoulder.y,
     hipCenterY,
     torsoHeight,
-    baseline.leftElevNorm,
+    baseline.leftShoulderElevationNormalized,
     leftArmAngle,
   );
 
@@ -112,7 +115,7 @@ export function detectShoulderCompensationForFrame({
     rightShoulder.y,
     hipCenterY,
     torsoHeight,
-    baseline.rightElevNorm,
+    baseline.rightShoulderElevationNormalized,
     rightArmAngle,
   );
 
