@@ -13,6 +13,8 @@ import { drawDepthLandmarks } from "./utils/depthVisualization";
 import {
   calculateAverage,
   calculateTorsoMetrics,
+  getTorsoUpVector,
+  projectOntoTorsoAxis,
 } from "./utils/compensationDetectionUtils";
 import type {
   ShoulderCompensationEvent,
@@ -138,19 +140,16 @@ function App() {
     )
       return;
 
-    const { hipCenterY, torsoHeight } = calculateTorsoMetrics(
-      leftShoulder,
-      rightShoulder,
+    const { hipMid, torsoUp } = getTorsoUpVector(
       leftHip,
       rightHip,
+      leftShoulder,
+      rightShoulder,
     );
-    if (torsoHeight < 0.01) return;
 
-    const leftShoulderElevationNormalized =
-      (leftShoulder.y - hipCenterY) / torsoHeight;
+    const leftShoulderElevationNormalized = projectOntoTorsoAxis(leftShoulder, hipMid, torsoUp);
 
-    const rightShoulderElevationNormalized =
-      (rightShoulder.y - hipCenterY) / torsoHeight;
+    const rightShoulderElevationNormalized =projectOntoTorsoAxis(rightShoulder, hipMid, torsoUp);
 
     // ── Phase 1: Calibration ─────────────────────────────────────────────
     if (!isCalibrated.current) {
@@ -190,8 +189,8 @@ function App() {
         rightShoulder,
         leftElbow,
         rightElbow,
-        hipCenterY,
-        torsoHeight,
+        leftHip,
+        rightHip,
         baseline,
       });
 

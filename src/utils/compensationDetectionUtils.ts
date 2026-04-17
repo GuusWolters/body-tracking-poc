@@ -33,7 +33,7 @@ export function calculateArmElevationAngleInDegrees(
   shoulder: NormalizedLandmark,
   elbow: NormalizedLandmark,
 ): number | null {
-  if (shoulder.visibility < 0.5 || elbow.visibility < 0.5) return null;
+  if (!shoulder.visibility || !elbow.visibility || shoulder.visibility < 0.5 || elbow.visibility < 0.5) return null;
 
   // Upper-arm vector (shoulder → elbow)
   const dx = elbow.x - shoulder.x;
@@ -47,6 +47,44 @@ export function calculateArmElevationAngleInDegrees(
   return (Math.acos(cosAngle) * 180) / Math.PI;
 }
 
+// Estimate torso rotation (yaw) based on shoulder positions
+
+export function getTorsoUpVector(
+  leftHip: NormalizedLandmark,
+  rightHip: NormalizedLandmark,
+  leftShoulder: NormalizedLandmark,
+  rightShoulder: NormalizedLandmark,
+) {
+  const hipMid = {
+    x: (leftHip.x + rightHip.x) / 2,
+    y: (leftHip.y + rightHip.y) / 2,
+  };
+
+  const shoulderMid = {
+    x: (leftShoulder.x + rightShoulder.x) / 2,
+    y: (leftShoulder.y + rightShoulder.y) / 2,
+  };
+
+  const vx = shoulderMid.x - hipMid.x;
+  const vy = shoulderMid.y - hipMid.y;
+  const mag = Math.sqrt(vx * vx + vy * vy);
+
+  return {
+    hipMid,
+    torsoUp: { x: vx / mag, y: vy / mag },
+  };
+}
+
+export function projectOntoTorsoAxis(
+  shoulder: NormalizedLandmark,
+  hipMid: { x: number; y: number },
+  torsoUp: { x: number; y: number },
+) {
+  const dx = shoulder.x - hipMid.x;
+  const dy = shoulder.y - hipMid.y;
+  return dx * torsoUp.x + dy * torsoUp.y;
+}
+
 /**
  * Detect shoulder compensation for one side.
  *
@@ -54,22 +92,16 @@ export function calculateArmElevationAngleInDegrees(
  * the arm is below the 70° elevation gate (elevation is not expected).
  */
 export function isShoulderCompensating(
-  shoulderY: number,
-  hipMidY: number,
-  torsoHeight: number,
-  baselineElevNorm: number,
+  shoulderElevTorso: number,          // result
+  baselineElevTorso: number,          // baseline
   armElevAngle: number | null,
 ): boolean {
-  // If arm is raised ≥ 70° from resting, shrugging is biomechanically expected
-  if (armElevAngle !== null && armElevAngle >= ARM_ELEVATION_GATE_DEG)
+  // If arm is raised ≥ 70°, shrugging is expected
+  if (armElevAngle !== null && armElevAngle >= ARM_ELEVATION_GATE_DEG) {
     return false;
+  }
 
-  // Current shoulder elevation normalised by torso height
-  const currentElevNorm = (shoulderY - hipMidY) / torsoHeight;
-
-  // Positive delta = shoulder rose above baseline
-  // (Y decreases going up in MediaPipe, so baseline - current > 0 means shoulder rose)
-  const delta = baselineElevNorm - currentElevNorm;
+  const delta = baselineElevTorso - shoulderElevTorso;
 
   return delta > ELEVATION_DELTA_THRESHOLD;
 }
@@ -79,21 +111,31 @@ export function detectShoulderCompensationForFrame({
   rightShoulder,
   leftElbow,
   rightElbow,
-  hipCenterY,
-  torsoHeight,
+  leftHip,
+  rightHip,
   baseline,
 }: {
   leftShoulder: NormalizedLandmark;
   rightShoulder: NormalizedLandmark;
   leftElbow: NormalizedLandmark;
   rightElbow: NormalizedLandmark;
-  hipCenterY: number;
-  torsoHeight: number;
+  leftHip: NormalizedLandmark;
+  rightHip: NormalizedLandmark;
   baseline: {
     leftShoulderElevationNormalized: number;
     rightShoulderElevationNormalized: number;
   };
 }) {
+  const { hipMid, torsoUp } = getTorsoUpVector(
+    leftHip,
+    rightHip,
+    leftShoulder,
+    rightShoulder,
+  );
+
+  const leftElev = projectOntoTorsoAxis(leftShoulder, hipMid, torsoUp);
+  const rightElev = projectOntoTorsoAxis(rightShoulder, hipMid, torsoUp);
+
   const leftArmAngle = calculateArmElevationAngleInDegrees(
     leftShoulder,
     leftElbow,
@@ -104,20 +146,16 @@ export function detectShoulderCompensationForFrame({
   );
 
   const leftCompensating = isShoulderCompensating(
-    leftShoulder.y,
-    hipCenterY,
-    torsoHeight,
-    baseline.leftShoulderElevationNormalized,
-    leftArmAngle,
-  );
+  leftElev,
+  baseline.leftShoulderElevationNormalized,
+  leftArmAngle,
+);
 
-  const rightCompensating = isShoulderCompensating(
-    rightShoulder.y,
-    hipCenterY,
-    torsoHeight,
-    baseline.rightShoulderElevationNormalized,
-    rightArmAngle,
-  );
+const rightCompensating = isShoulderCompensating(
+  rightElev,
+  baseline.rightShoulderElevationNormalized,
+  rightArmAngle,
+);
 
   return { leftCompensating, rightCompensating };
 }
