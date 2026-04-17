@@ -12,7 +12,6 @@ import { drawConnectors } from "@mediapipe/drawing_utils";
 import { drawDepthLandmarks } from "./utils/depthVisualization";
 import {
   calculateAverage,
-  calculateTorsoMetrics,
   getTorsoUpVector,
   projectOntoTorsoAxis,
 } from "./utils/compensationDetectionUtils";
@@ -42,11 +41,12 @@ function App() {
 
   // Calibration
   const calibFramesRef = useRef<
-    { leftElevation: number; rightElevation: number }[]
+    { leftElevation: number; rightElevation: number; shoulderWidth: number }[]
   >([]);
   const baselineRef = useRef<{
     leftShoulderElevationNormalized: number;
     rightShoulderElevationNormalized: number;
+    shoulderWidthMeters: number;
   } | null>(null);
   const isCalibrated = useRef(false);
   const sessionStartMs = useRef<number>(0);
@@ -153,10 +153,18 @@ function App() {
 
     // ── Phase 1: Calibration ─────────────────────────────────────────────
     if (!isCalibrated.current) {
+      const shoulderWidth =
+        Math.sqrt(
+          (leftShoulder.x - rightShoulder.x) ** 2 +
+          (leftShoulder.y - rightShoulder.y) ** 2 +
+          (leftShoulder.z - rightShoulder.z) ** 2
+        );
+
       calibFramesRef.current.push({
-        leftElevation: leftShoulderElevationNormalized,
-        rightElevation: rightShoulderElevationNormalized,
-      });
+          leftElevation: leftShoulderElevationNormalized,
+          rightElevation: rightShoulderElevationNormalized,
+          shoulderWidth,
+        });
 
       if (calibFramesRef.current.length >= CALIBRATION_FRAMES) {
         const s = calibFramesRef.current;
@@ -167,6 +175,7 @@ function App() {
           rightShoulderElevationNormalized: calculateAverage(
             s.map((f) => f.rightElevation),
           ),
+          shoulderWidthMeters: calculateAverage(s.map(f => f.shoulderWidth)),
         };
         isCalibrated.current = true;
         sessionStartMs.current = performance.now();
@@ -191,7 +200,11 @@ function App() {
         rightElbow,
         leftHip,
         rightHip,
-        baseline,
+        baseline: {
+          leftElev: baseline.leftShoulderElevationNormalized,
+          rightElev: baseline.rightShoulderElevationNormalized,
+          shoulderWidthMeters: baseline.shoulderWidthMeters,
+        },
       });
 
     // Smooth with rolling buffer
