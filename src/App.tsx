@@ -9,20 +9,73 @@ import {
 } from "@mediapipe/pose";
 import "./App.css";
 import { drawConnectors } from "@mediapipe/drawing_utils";
-import { drawDepthLandmarks } from "./utils/depthVisualization";
-import {
-  calculateAverage,
-  getTorsoUpVector,
-  projectOntoTorsoAxis,
-} from "./utils/compensationDetectionUtils";
-import type {
-  ShoulderCompensationEvent,
-  ShoulderSide,
-} from "./types/compensationDetectionTypes";
-import { isLandmarkVisible } from "./utils/landmarkUtils";
-import { detectShoulderCompensationForFrame } from "./utils/compensationDetectionUtils";
 
 const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
+// ─── Depth visualisation (unchanged) ─────────────────────────────────────────
+
+function zToDepth(z: number): number {
+  const clamped = Math.max(-0.5, Math.min(0.5, z));
+  return Math.round(((clamped + 0.5) / 1.0) * 100);
+}
+
+function depthToColor(depth: number): string {
+  const t = depth / 100;
+  if (t < 0.5) {
+    const r = 255;
+    const g = Math.round(255 * (t * 2));
+    return `rgb(${r},${g},0)`;
+  } else {
+    const r = Math.round(255 * (1 - (t - 0.5) * 2));
+    const b = Math.round(255 * ((t - 0.5) * 2));
+    return `rgb(${r},0,${b})`;
+  }
+}
+
+function drawDepthLandmarks(
+  ctx: CanvasRenderingContext2D,
+  landmarks: { x: number; y: number; z: number }[] | undefined,
+  w: number,
+  h: number,
+  radius: number,
+) {
+  if (!landmarks) return;
+  for (const lm of landmarks) {
+    const depth = zToDepth(lm.z);
+    const color = depthToColor(depth);
+    ctx.beginPath();
+    ctx.arc(lm.x * w, lm.y * h, radius, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = "#000";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+// ─── Shoulder compensation types ─────────────────────────────────────────────
+
+type BodyPart = "left shoulder" | "right shoulder";
+
+type CompensationType = "Shoulder Elevation";
+
+type ShoulderCompensationEvent = {
+  bodyPart: BodyPart;
+  startTime: number;
+  endTime: number;
+  compensationType: CompensationType;
+};
+
+// ─── Compensation detection constants ────────────────────────────────────────
+
+// How much a shoulder must rise above its calibrated resting position
+// (normalised by the reference length) to be flagged as compensation.
+// 0.04 catches subtle 1-2 cm shrugs; raise toward 0.08 if too sensitive.
+const ELEVATION_DELTA_THRESHOLD = 0.04;
+
+// Arm elevation angle (degrees from resting-at-side) above which shoulder
+// shrugging is expected and should NOT be flagged as compensation.
+const ARM_ELEVATION_GATE_DEG = 70;
 
 // Minimum duration for an event to be recorded (filters noise blips).
 const MIN_EVENT_DURATION_S = 0.5;
@@ -30,8 +83,70 @@ const MIN_EVENT_DURATION_S = 0.5;
 // Frames to hold in the rolling-vote smoothing buffer per side.
 const SMOOTHING_FRAMES = 8;
 
+// Majority-vote threshold: fraction of buffer frames that must show
+// compensation before we call it stable. 0.4 = 40% majority.
+// Lower = catches subtler/briefer shrugs; raise if too many false positives.
+const VOTE_THRESHOLD = 0.4;
+
 // How many frames to collect for the baseline (at ~30 fps ≈ 3 seconds).
 const CALIBRATION_FRAMES = 90;
+
+// ─── Geometry helpers ─────────────────────────────────────────────────────────
+
+function avg(arr: number[]): number {
+  return arr.length === 0 ? 0 : arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+
+/**
+ * Compute the elevation angle of the upper arm relative to resting (arm at side).
+ *
+ * In MediaPipe normalised coords Y increases downward, so "down" is +Y.
+ * The resting arm vector points straight down from the shoulder: (0, +1).
+ * We compare that to the actual shoulder→elbow vector and return the angle (0–180°).
+ * 0° = arm hanging at side. 90° = arm parallel to ground. 180° = arm straight up.
+ */
+function armElevationDeg(
+  shoulder: NormalizedLandmark,
+  elbow: NormalizedLandmark,
+): number | null {
+  if (shoulder.visibility < 0.5 || elbow.visibility < 0.5) return null;
+
+  // Upper-arm vector (shoulder → elbow)
+  const dx = elbow.x - shoulder.x;
+  const dy = elbow.y - shoulder.y;
+  const mag = Math.sqrt(dx * dx + dy * dy);
+  if (mag < 1e-6) return null;
+
+  // Resting vector = straight down = (0, 1) in normalised coords
+  // dot product with (0,1) = dy / mag
+  const cosAngle = Math.max(-1, Math.min(1, dy / mag));
+  return (Math.acos(cosAngle) * 180) / Math.PI;
+}
+
+/**
+ * Detect shoulder compensation for one side.
+ *
+ * shoulderElevNorm  — (shoulderY - referenceY) / referenceLength for this frame
+ * baselineElevNorm  — same value captured during calibration at rest
+ * armElevAngle      — degrees from resting-at-side (null if elbow not visible)
+ *
+ * Returns true when the shoulder is elevated above its baseline AND
+ * the arm is below the 70° elevation gate (elevation is not expected).
+ */
+function isShoulderCompensating(
+  shoulderElevNorm: number,
+  baselineElevNorm: number,
+  armElevAngle: number | null,
+): boolean {
+  // If arm is raised ≥ 70° from resting, shrugging is biomechanically expected
+  if (armElevAngle !== null && armElevAngle >= ARM_ELEVATION_GATE_DEG)
+    return false;
+
+  // In MediaPipe Y increases downward, so a risen shoulder has a smaller Y.
+  // baseline - current > 0 means the shoulder is currently higher than at rest.
+  const delta = baselineElevNorm - shoulderElevNorm;
+  return delta > ELEVATION_DELTA_THRESHOLD;
+}
 
 // ─── Component ───────────────────────────────────────────────────────────────
 
@@ -39,45 +154,40 @@ function App() {
   const webcamRef = useRef<Webcam>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  // ── Detection state (all in refs to avoid stale closures in onResults) ────
+
   // Calibration
-  const calibFramesRef = useRef<
-    { leftElevation: number; rightElevation: number; shoulderWidth: number }[]
-  >([]);
+  const calibFramesRef = useRef<{ lElev: number; rElev: number }[]>([]);
   const baselineRef = useRef<{
-    leftShoulderElevationNormalized: number;
-    rightShoulderElevationNormalized: number;
-    shoulderWidthMeters: number;
+    leftElevNorm: number;
+    rightElevNorm: number;
   } | null>(null);
   const isCalibrated = useRef(false);
   const sessionStartMs = useRef<number>(0);
 
   // Per-side smoothing buffers (boolean → number 0/1 for avg)
-  const leftCompensationBuffer = useRef<number[]>([]);
-  const rightCompensationBuffer = useRef<number[]>([]);
+  const lCompBuf = useRef<number[]>([]);
+  const rCompBuf = useRef<number[]>([]);
 
   // Ongoing events
-  const activeLeftShoulderCompensationEvent =
-    useRef<ShoulderCompensationEvent | null>(null);
-
-  const activeRightShoulderCompensationEvent =
-    useRef<ShoulderCompensationEvent | null>(null);
-
+  const lOngoing = useRef<ShoulderCompensationEvent | null>(null);
+  const rOngoing = useRef<ShoulderCompensationEvent | null>(null);
   const eventsRef = useRef<ShoulderCompensationEvent[]>([]);
 
   // ── React display state ───────────────────────────────────────────────────
   const [calibrated, setCalibrated] = useState(false);
-  const [leftCompensation, setLeftCompensation] = useState(false);
-  const [rightCompensation, setRightCompensation] = useState(false);
+  const [leftComp, setLeftComp] = useState(false);
+  const [rightComp, setRightComp] = useState(false);
   const [eventCount, setEventCount] = useState(0);
 
   // Keep setState refs stable so onResults never closes over stale setters
-  const setLeftCompensationRef = useRef(setLeftCompensation);
-  const setRightCompensationRef = useRef(setRightCompensation);
+  const setLeftCompRef = useRef(setLeftComp);
+  const setRightCompRef = useRef(setRightComp);
   const setCalibratedRef = useRef(setCalibrated);
   const setEventCountRef = useRef(setEventCount);
   useEffect(() => {
-    setLeftCompensationRef.current = setLeftCompensation;
-    setRightCompensationRef.current = setRightCompensation;
+    setLeftCompRef.current = setLeftComp;
+    setRightCompRef.current = setRightComp;
     setCalibratedRef.current = setCalibrated;
     setEventCountRef.current = setEventCount;
   });
@@ -120,132 +230,130 @@ function App() {
 
     // ── Compensation detection ───────────────────────────────────────────
     if (!results.poseLandmarks) return;
-    const poseLandmarks = results.poseLandmarks;
+    const lm = results.poseLandmarks;
 
-    const leftShoulder = poseLandmarks[11];
-    const rightShoulder = poseLandmarks[12];
+    const lShoulder = lm[11],
+      rShoulder = lm[12];
+    const lElbow = lm[13],
+      rElbow = lm[14];
+    const lHip = lm[23],
+      rHip = lm[24];
 
-    const leftElbow = poseLandmarks[13];
-    const rightElbow = poseLandmarks[14];
+    // Shoulders must always be visible
+    if (lShoulder.visibility < 0.5 || rShoulder.visibility < 0.5) return;
 
-    const leftHip = poseLandmarks[23];
-    const rightHip = poseLandmarks[24];
+    // ── Seated-aware reference geometry ──────────────────────────────────
+    //
+    // When sitting at a table the hips are often occluded. We use two modes:
+    //
+    //  STANDING — hips visible: reference point = hip midpoint, reference
+    //    length = torso height (shoulder mid → hip mid). Most stable.
+    //
+    //  SEATED   — hips not visible: reference point = shoulder midpoint Y
+    //    shifted down by one shoulder-width (keeps the normalised values in
+    //    a similar range to standing so the same threshold applies).
+    //    Reference length = shoulder width.
+    //
+    // In both cases we compute:
+    //   elevNorm = (shoulderY - referenceY) / referenceLength
+    // A more negative value = shoulder higher in space.
 
-    // Need shoulders + hips visible for reliable torso measurement
-    if (
-      !isLandmarkVisible(leftShoulder) ||
-      !isLandmarkVisible(rightShoulder) ||
-      !isLandmarkVisible(leftHip) ||
-      !isLandmarkVisible(rightHip)
-    )
-      return;
+    const shoulderWidth = Math.abs(lShoulder.x - rShoulder.x);
+    if (shoulderWidth < 0.01) return; // degenerate frame
 
-    const { hipMid, torsoUp } = getTorsoUpVector(
-      leftHip,
-      rightHip,
-      leftShoulder,
-      rightShoulder,
-    );
+    const hipsVisible = lHip.visibility >= 0.5 && rHip.visibility >= 0.5;
 
-    const leftShoulderElevationNormalized = projectOntoTorsoAxis(leftShoulder, hipMid, torsoUp);
+    let referenceY: number;
+    let referenceLength: number;
 
-    const rightShoulderElevationNormalized =projectOntoTorsoAxis(rightShoulder, hipMid, torsoUp);
+    if (hipsVisible) {
+      referenceY = (lHip.y + rHip.y) / 2;
+      referenceLength = Math.abs((lShoulder.y + rShoulder.y) / 2 - referenceY);
+      if (referenceLength < 0.01) return;
+    } else {
+      // Seated fallback: anchor one shoulder-width below the shoulder midpoint
+      const shoulderMidY = (lShoulder.y + rShoulder.y) / 2;
+      referenceY = shoulderMidY + shoulderWidth;
+      referenceLength = shoulderWidth;
+    }
+
+    const lElevNorm = (lShoulder.y - referenceY) / referenceLength;
+    const rElevNorm = (rShoulder.y - referenceY) / referenceLength;
 
     // ── Phase 1: Calibration ─────────────────────────────────────────────
     if (!isCalibrated.current) {
-      const shoulderWidth =
-        Math.sqrt(
-          (leftShoulder.x - rightShoulder.x) ** 2 +
-          (leftShoulder.y - rightShoulder.y) ** 2 +
-          (leftShoulder.z - rightShoulder.z) ** 2
-        );
-
-      calibFramesRef.current.push({
-          leftElevation: leftShoulderElevationNormalized,
-          rightElevation: rightShoulderElevationNormalized,
-          shoulderWidth,
-        });
+      calibFramesRef.current.push({ lElev: lElevNorm, rElev: rElevNorm });
 
       if (calibFramesRef.current.length >= CALIBRATION_FRAMES) {
         const s = calibFramesRef.current;
         baselineRef.current = {
-          leftShoulderElevationNormalized: calculateAverage(
-            s.map((f) => f.leftElevation),
-          ),
-          rightShoulderElevationNormalized: calculateAverage(
-            s.map((f) => f.rightElevation),
-          ),
-          shoulderWidthMeters: calculateAverage(s.map(f => f.shoulderWidth)),
+          leftElevNorm: avg(s.map((f) => f.lElev)),
+          rightElevNorm: avg(s.map((f) => f.rElev)),
         };
         isCalibrated.current = true;
         sessionStartMs.current = performance.now();
-        leftCompensationBuffer.current = [];
-        rightCompensationBuffer.current = [];
+        lCompBuf.current = [];
+        rCompBuf.current = [];
         setCalibratedRef.current(true);
         console.log("Shoulder baseline captured:", baselineRef.current);
       }
-      return;
+      return; // don't detect until calibrated
     }
 
     // ── Phase 2: Detection ───────────────────────────────────────────────
     const baseline = baselineRef.current!;
     const now = (performance.now() - sessionStartMs.current) / 1000;
 
+    // Arm elevation angles — null if elbow not visible
+    const lArmAngle = armElevationDeg(lShoulder, lElbow);
+    const rArmAngle = armElevationDeg(rShoulder, rElbow);
+
     // Per-side raw compensation signal
-    const { leftCompensating, rightCompensating } =
-      detectShoulderCompensationForFrame({
-        leftShoulder,
-        rightShoulder,
-        leftElbow,
-        rightElbow,
-        leftHip,
-        rightHip,
-        baseline: {
-          leftElev: baseline.leftShoulderElevationNormalized,
-          rightElev: baseline.rightShoulderElevationNormalized,
-          shoulderWidthMeters: baseline.shoulderWidthMeters,
-        },
-      });
+    const lRaw = isShoulderCompensating(
+      lElevNorm,
+      baseline.leftElevNorm,
+      lArmAngle,
+    );
+    const rRaw = isShoulderCompensating(
+      rElevNorm,
+      baseline.rightElevNorm,
+      rArmAngle,
+    );
 
     // Smooth with rolling buffer
-    leftCompensationBuffer.current.push(leftCompensating ? 1 : 0);
-    rightCompensationBuffer.current.push(rightCompensating ? 1 : 0);
-    if (leftCompensationBuffer.current.length > SMOOTHING_FRAMES)
-      leftCompensationBuffer.current.shift();
-    if (rightCompensationBuffer.current.length > SMOOTHING_FRAMES)
-      rightCompensationBuffer.current.shift();
+    lCompBuf.current.push(lRaw ? 1 : 0);
+    rCompBuf.current.push(rRaw ? 1 : 0);
+    if (lCompBuf.current.length > SMOOTHING_FRAMES) lCompBuf.current.shift();
+    if (rCompBuf.current.length > SMOOTHING_FRAMES) rCompBuf.current.shift();
 
-    // Stable signal: majority vote (> 50% of frames in buffer = compensating)
-    const leftShoulderStable =
-      calculateAverage(leftCompensationBuffer.current) > 0.5;
-    const rightShoulderStable =
-      calculateAverage(rightCompensationBuffer.current) > 0.5;
+    // Stable signal: vote threshold (fraction of buffer frames compensating)
+    const lStable = avg(lCompBuf.current) > VOTE_THRESHOLD;
+    const rStable = avg(rCompBuf.current) > VOTE_THRESHOLD;
 
-    setLeftCompensationRef.current(leftShoulderStable);
-    setRightCompensationRef.current(rightShoulderStable);
+    setLeftCompRef.current(lStable);
+    setRightCompRef.current(rStable);
 
     // ── Event logging ────────────────────────────────────────────────────
 
     function updateEvent(
       stable: boolean,
       ongoing: React.MutableRefObject<ShoulderCompensationEvent | null>,
-      side: ShoulderSide,
+      side: BodyPart,
     ) {
       if (stable) {
         if (!ongoing.current) {
           ongoing.current = {
-            side,
-            startTimeInSeconds: now,
-            endTimeInSeconds: now,
+            bodyPart: side,
+            startTime: now,
+            endTime: now,
+            compensationType: "Shoulder Elevation",
           };
         } else {
-          ongoing.current.endTimeInSeconds = now;
+          ongoing.current.endTime = now;
         }
       } else {
         if (ongoing.current) {
-          const dur =
-            ongoing.current.endTimeInSeconds -
-            ongoing.current.startTimeInSeconds;
+          const dur = ongoing.current.endTime - ongoing.current.startTime;
           if (dur >= MIN_EVENT_DURATION_S) {
             eventsRef.current.push({ ...ongoing.current });
             setEventCountRef.current(eventsRef.current.length);
@@ -255,17 +363,9 @@ function App() {
       }
     }
 
-    updateEvent(
-      leftShoulderStable,
-      activeLeftShoulderCompensationEvent,
-      "left",
-    );
-    updateEvent(
-      rightShoulderStable,
-      activeRightShoulderCompensationEvent,
-      "right",
-    );
-  }, []);
+    updateEvent(lStable, lOngoing, "left shoulder");
+    updateEvent(rStable, rOngoing, "right shoulder");
+  }, []); // stable — everything accessed via refs
 
   // ── Pose + Camera setup ───────────────────────────────────────────────────
 
@@ -306,6 +406,10 @@ function App() {
     console.log("Shoulder Compensation Events:", eventsRef.current);
   };
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Render
+  // ─────────────────────────────────────────────────────────────────────────
+
   return (
     <div className="App">
       <Webcam ref={webcamRef} videoConstraints={{ facingMode: "user" }} />
@@ -319,11 +423,11 @@ function App() {
           </div>
         ) : (
           <div style={ui.row}>
-            <div style={ui.pill(leftCompensation ? "#f59e0b" : "#22c55e")}>
-              {leftCompensation ? "⚠ Left Shoulder" : "✓ Left OK"}
+            <div style={ui.pill(leftComp ? "#f59e0b" : "#22c55e")}>
+              {leftComp ? "⚠ Left Shoulder" : "✓ Left OK"}
             </div>
-            <div style={ui.pill(rightCompensation ? "#f59e0b" : "#22c55e")}>
-              {rightCompensation ? "⚠ Right Shoulder" : "✓ Right OK"}
+            <div style={ui.pill(rightComp ? "#f59e0b" : "#22c55e")}>
+              {rightComp ? "⚠ Right Shoulder" : "✓ Right OK"}
             </div>
             <div style={ui.pill("#334155")} onClick={logEvents}>
               {eventCount} event{eventCount !== 1 ? "s" : ""}
