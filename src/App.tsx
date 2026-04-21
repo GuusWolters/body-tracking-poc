@@ -91,6 +91,9 @@ const VOTE_THRESHOLD = 0.4;
 // How many frames to collect for the baseline (at ~30 fps ≈ 3 seconds).
 const CALIBRATION_FRAMES = 90;
 
+// Time limit for calibration phase before reset (ms)- 10 seconds.
+const CALIBRATION_TIMEOUT_MS = 10000;
+
 // ─── Geometry helpers ─────────────────────────────────────────────────────────
 
 function avg(arr: number[]): number {
@@ -155,6 +158,9 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // ── Detection state (all in refs to avoid stale closures in onResults) ────
+
+  // Calibration buffer
+  const calibrationStartTimeRef = useRef<number | null>(null);
 
   // Calibration
   const calibFramesRef = useRef<{ lElev: number; rElev: number }[]>([]);
@@ -280,8 +286,21 @@ function App() {
     const lElevNorm = (lShoulder.y - referenceY) / referenceLength;
     const rElevNorm = (rShoulder.y - referenceY) / referenceLength;
 
-    // ── Phase 1: Calibration ─────────────────────────────────────────────
+    // ── Phase 1: Buffer and Calibration ─────────────────────────────────────────────
     if (!isCalibrated.current) {
+      const now = performance.now();
+      if (!calibrationStartTimeRef.current) {
+        calibrationStartTimeRef.current = now;
+        console.log("Starting calibration buffer...");
+        return;
+      } 
+
+      const elapsed = now - calibrationStartTimeRef.current;
+
+      if (elapsed < CALIBRATION_TIMEOUT_MS) {
+        return;
+      }
+
       calibFramesRef.current.push({ lElev: lElevNorm, rElev: rElevNorm });
 
       if (calibFramesRef.current.length >= CALIBRATION_FRAMES) {
