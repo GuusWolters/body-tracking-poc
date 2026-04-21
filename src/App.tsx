@@ -60,8 +60,8 @@ type CompensationType = "Shoulder Elevation";
 
 type ShoulderCompensationEvent = {
   bodyPart: BodyPart;
-  startTime: number;
-  endTime: number;
+  startTime: string;
+  endTime: string;
   compensationType: CompensationType;
 };
 
@@ -346,7 +346,7 @@ function App() {
     // ── Detection ─────────────────────────────────────────────────────────
 
     const baseline = baselineRef.current!;
-    const now = (performance.now() - sessionStartMs.current) / 1000;
+    const now = new Date().toISOString(); // UTC timestamp
 
     // Arm elevation relative to body axis — consistent in standing and seated
     const lArmAngle = armElevationRelativeToBody(
@@ -398,6 +398,8 @@ function App() {
       ongoing: React.MutableRefObject<ShoulderCompensationEvent | null>,
       side: BodyPart,
     ) {
+      const now = new Date().toISOString();
+
       if (stable) {
         if (!ongoing.current) {
           ongoing.current = {
@@ -410,11 +412,16 @@ function App() {
           ongoing.current.endTime = now;
         }
       } else if (ongoing.current) {
-        const dur = ongoing.current.endTime - ongoing.current.startTime;
+        const dur =
+          (Date.parse(ongoing.current.endTime) -
+            Date.parse(ongoing.current.startTime)) /
+          1000;
+
         if (dur >= MIN_EVENT_DURATION_S) {
           eventsRef.current.push({ ...ongoing.current });
           setEventCountRef.current(eventsRef.current.length);
         }
+
         ongoing.current = null;
       }
     }
