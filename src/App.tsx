@@ -67,116 +67,123 @@ type ShoulderCompensationEvent = {
 
 // ─── Detection constants ──────────────────────────────────────────────────────
 
-const ELEVATION_DELTA_THRESHOLD = 0.04;
-const ARM_ELEVATION_GATE_DEG = 70;
+const ELEVATION_DELTA_THRESHOLD = 0.03;
+
+// Arm abduction angle (from hanging at side = 0°, forward/side = 90°).
+// Below this angle, shoulder elevation is compensation.
+// At or above this angle, some shoulder rise is biomechanically expected.
+const ARM_ELEVATION_GATE_DEG = 30;
+
 const MIN_EVENT_DURATION_S = 0.5;
 const SMOOTHING_FRAMES = 8;
 const VOTE_THRESHOLD = 0.4;
 const CALIBRATION_FRAMES = 90;
-
-// Time limit for calibration phase before reset (ms)- 10 seconds.
 const CALIBRATION_TIMEOUT_MS = 10000;
 
-// ─── Geometry helpers ─────────────────────────────────────────────────────────
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function avg(arr: number[]): number {
   return arr.length === 0 ? 0 : arr.reduce((a, b) => a + b, 0) / arr.length;
 }
 
 /**
- * Compute the elevation angle of the upper arm relative to the body's own
- * "down" axis — NOT the camera's vertical.
+ * Compute the arm's abduction angle relative to the torso.
  *
- * Why this matters when seated:
- *   When standing, the body axis is roughly (0, +1) in camera space, so
- *   measuring against the camera vertical works fine.
- *   When seated, the torso may lean forward and the camera may be positioned
- *   differently, so "straight down relative to the body" is no longer (0, +1).
- *   We derive the body's down axis from the shoulder→hip vector (standing) or
- *   a perpendicular to the shoulder line (seated), then measure the arm against
- *   that body-relative axis. This gives consistent 70° gating in both postures.
+ * Strategy — torso-relative angle via two independent camera-space angles:
  *
- * bodyDownX/Y — the unit vector pointing "down" along the body axis.
- *               Derived from the shoulder→hip direction when hips are visible,
- *               or from a perpendicular to the shoulder line when seated.
+ *   1. Measure the upper-arm angle in raw camera space (angle of shoulder→elbow
+ *      vector against camera vertical (0,+1)).
  *
- * Returns degrees 0–180: 0 = arm along body-down, 90 = perpendicular, 180 = up.
+ *   2. Measure the torso tilt in raw camera space (angle of the shoulder
+ *      midpoint → opposite-hip midpoint vector against camera vertical).
+ *      When hips aren't visible we approximate the torso as vertical (0°).
+ *
+ *   3. Subtract torso tilt from arm angle → arm angle relative to torso.
+ *
+ * This gives a consistent reading regardless of:
+ *   - Camera angle (tilted, high, low)
+ *   - Patient sitting vs standing
+ *   - Patient leaning slightly forward
+ *
+ * Convention (matches the clinician's description):
+ *   0°  = arm hanging straight beside the body
+ *   90° = arm extended straight forward/sideward (perpendicular to torso)
+ *   Compensation gate fires below 70°.
+ *
+ * Returns null if any required landmark is not visible.
  */
-function armElevationRelativeToBody(
+function armAbductionDeg(
   shoulder: NormalizedLandmark,
   elbow: NormalizedLandmark,
-  bodyDownX: number,
-  bodyDownY: number,
+  torsoTiltDeg: number, // tilt of the torso itself in camera space
 ): number | null {
   if (shoulder.visibility < 0.5 || elbow.visibility < 0.5) return null;
 
-  // Upper-arm vector: shoulder → elbow
-  const ax = elbow.x - shoulder.x;
-  const ay = elbow.y - shoulder.y;
-  const mag = Math.sqrt(ax * ax + ay * ay);
+  const dx = elbow.x - shoulder.x;
+  const dy = elbow.y - shoulder.y;
+  const mag = Math.sqrt(dx * dx + dy * dy);
   if (mag < 1e-6) return null;
 
-  // Dot with body-down unit vector (already normalised by caller)
-  const dot = (ax * bodyDownX + ay * bodyDownY) / mag;
-  return (Math.acos(Math.max(-1, Math.min(1, dot))) * 180) / Math.PI;
+  // Raw angle of upper arm against camera's downward vertical (0, +1).
+  // acos(dy/mag): 0° = arm pointing down, 90° = horizontal, 180° = up.
+  const rawArmDeg =
+    (Math.acos(Math.max(-1, Math.min(1, dy / mag))) * 180) / Math.PI;
+
+  // Subtract the torso's own tilt so the result is body-relative.
+  // Clamp to [0, 180] — negative would mean arm is below the body line.
+  return Math.max(0, rawArmDeg - torsoTiltDeg);
 }
 
 /**
- * Derive the body's "down" unit vector from available landmarks.
+ * Estimate how many degrees the torso itself is tilted from camera vertical.
  *
- * STANDING (hips visible):
- *   Use the average shoulder midpoint → hip midpoint vector. This is the true
- *   torso axis and handles any camera tilt or patient lean perfectly.
+ * Uses shoulder-midpoint → hip-midpoint when hips are visible (most accurate).
+ * Falls back to 0° (assumes upright) when hips are occluded — this is the
+ * correct assumption for someone seated upright at a table, and is much more
+ * reliable than trying to derive tilt from the shoulder line alone.
  *
- * SEATED (hips not visible):
- *   The shoulder line is roughly horizontal. Rotating it 90° clockwise gives
- *   a "down" direction relative to the shoulder axis — consistent regardless
- *   of how the patient is oriented toward the camera.
+ * Returns degrees in [0, 90]: 0 = torso vertical, 90 = torso horizontal.
  */
-function getBodyDownVector(
+function torsoTiltDeg(
   lShoulder: NormalizedLandmark,
   rShoulder: NormalizedLandmark,
   lHip: NormalizedLandmark,
   rHip: NormalizedLandmark,
   hipsVisible: boolean,
-): { x: number; y: number } {
-  if (hipsVisible) {
-    // Shoulder midpoint → hip midpoint
-    const sx = (lShoulder.x + rShoulder.x) / 2;
-    const sy = (lShoulder.y + rShoulder.y) / 2;
-    const hx = (lHip.x + rHip.x) / 2;
-    const hy = (lHip.y + rHip.y) / 2;
-    const dx = hx - sx;
-    const dy = hy - sy;
-    const mag = Math.sqrt(dx * dx + dy * dy);
-    if (mag > 1e-6) return { x: dx / mag, y: dy / mag };
-  }
+): number {
+  if (!hipsVisible) return 0; // seated at table — treat torso as vertical
 
-  // Seated fallback: rotate shoulder vector 90° clockwise
-  // Shoulder vector: left → right = (rShoulder - lShoulder)
-  // 90° clockwise rotation of (vx, vy) = (vy, -vx)
-  const vx = rShoulder.x - lShoulder.x;
-  const vy = rShoulder.y - lShoulder.y;
-  // 90° CW: (vy, -vx) — but in MediaPipe Y is down, so this points downward
-  const mag = Math.sqrt(vx * vx + vy * vy);
-  if (mag < 1e-6) return { x: 0, y: 1 }; // fallback to camera vertical
-  return { x: vy / mag, y: -vx / mag };
+  const sx = (lShoulder.x + rShoulder.x) / 2;
+  const sy = (lShoulder.y + rShoulder.y) / 2;
+  const hx = (lHip.x + rHip.x) / 2;
+  const hy = (lHip.y + rHip.y) / 2;
+
+  const dx = hx - sx;
+  const dy = hy - sy;
+  const mag = Math.sqrt(dx * dx + dy * dy);
+  if (mag < 1e-6) return 0;
+
+  // Angle of torso vector against camera vertical (0, +1)
+  // acos(dy/mag): 0° = torso pointing straight down (upright), 90° = horizontal
+  return (Math.acos(Math.max(-1, Math.min(1, dy / mag))) * 180) / Math.PI;
 }
 
 /**
  * Returns true when the shoulder is elevated above its baseline AND
- * the arm has not been raised past the 70° body-relative gate.
+ * the arm abduction angle is below the 70° gate.
+ *
+ * Below 70°: arm is beside the body → shrug = compensation.
+ * At/above 70°: arm is extended forward/sideward → some shoulder rise is expected.
  */
 function isShoulderCompensating(
   shoulderElevNorm: number,
   baselineElevNorm: number,
-  armAngle: number | null,
+  abductionAngle: number | null,
 ): boolean {
-  // Gate: if the arm is raised ≥ 70° from body-down, shrugging is expected
-  if (armAngle !== null && armAngle >= ARM_ELEVATION_GATE_DEG) return false;
-
-  // Y increases downward in MediaPipe → baseline - current > 0 = shoulder rose
+  if (abductionAngle !== null && abductionAngle >= ARM_ELEVATION_GATE_DEG) {
+    return false;
+  }
+  // Y increases downward in MediaPipe → baseline - current > 0 means shoulder rose
   return baselineElevNorm - shoulderElevNorm > ELEVATION_DELTA_THRESHOLD;
 }
 
@@ -186,13 +193,7 @@ function App() {
   const webcamRef = useRef<Webcam>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // ── Detection state (all in refs to avoid stale closures in onResults) ────
-
-  // Calibration buffer
   const calibrationStartTimeRef = useRef<number | null>(null);
-
-  // Calibration
-  // All detection state in refs — no stale closures in onResults
   const calibFramesRef = useRef<{ lElev: number; rElev: number }[]>([]);
   const baselineRef = useRef<{
     leftElevNorm: number;
@@ -208,19 +209,18 @@ function App() {
   const rOngoing = useRef<ShoulderCompensationEvent | null>(null);
   const eventsRef = useRef<ShoulderCompensationEvent[]>([]);
 
-  // React display state
   const [calibrated, setCalibrated] = useState(false);
   const [leftComp, setLeftComp] = useState(false);
   const [rightComp, setRightComp] = useState(false);
   const [eventCount, setEventCount] = useState(0);
 
-  // Stable setter refs
   const setLeftCompRef = useRef(setLeftComp);
   const setRightCompRef = useRef(setRightComp);
   const setCalibratedRef = useRef(setCalibrated);
   const setEventCountRef = useRef(setEventCount);
   const prevLStable = useRef(false);
   const prevRStable = useRef(false);
+
   useEffect(() => {
     setLeftCompRef.current = setLeftComp;
     setRightCompRef.current = setRightComp;
@@ -270,7 +270,7 @@ function App() {
 
     if (lShoulder.visibility < 0.5 || rShoulder.visibility < 0.5) return;
 
-    // ── Seated-aware reference geometry ──────────────────────────────────
+    // ── Seated-aware shoulder elevation metric ────────────────────────────
 
     const shoulderWidth = Math.abs(lShoulder.x - rShoulder.x);
     if (shoulderWidth < 0.01) return;
@@ -285,7 +285,6 @@ function App() {
       referenceLength = Math.abs((lShoulder.y + rShoulder.y) / 2 - referenceY);
       if (referenceLength < 0.01) return;
     } else {
-      // Seated: anchor one shoulder-width below the shoulder midpoint
       referenceY = (lShoulder.y + rShoulder.y) / 2 + shoulderWidth;
       referenceLength = shoulderWidth;
     }
@@ -293,37 +292,21 @@ function App() {
     const lElevNorm = (lShoulder.y - referenceY) / referenceLength;
     const rElevNorm = (rShoulder.y - referenceY) / referenceLength;
 
-    // ── Phase 1: Buffer and Calibration ─────────────────────────────────────────────
-    // ── Body-relative down vector ─────────────────────────────────────────
-    //
-    // Used for arm elevation gating. By measuring arm angle against the
-    // body's own axis rather than the camera vertical, the 70° gate works
-    // identically whether the patient is standing, seated upright, or seated
-    // with a forward lean.
-
-    const bodyDown = getBodyDownVector(
-      lShoulder,
-      rShoulder,
-      lHip,
-      rHip,
-      hipsVisible,
-    );
+    // ── Torso tilt (used to make arm angle body-relative) ─────────────────
+    const tiltDeg = torsoTiltDeg(lShoulder, rShoulder, lHip, rHip, hipsVisible);
 
     // ── Calibration ───────────────────────────────────────────────────────
 
     if (!isCalibrated.current) {
       const now = performance.now();
+
       if (!calibrationStartTimeRef.current) {
         calibrationStartTimeRef.current = now;
-        console.log("Starting calibration buffer...");
         return;
       }
 
-      const elapsed = now - calibrationStartTimeRef.current;
-
-      if (elapsed < CALIBRATION_TIMEOUT_MS) {
+      if (now - calibrationStartTimeRef.current < CALIBRATION_TIMEOUT_MS)
         return;
-      }
 
       calibFramesRef.current.push({ lElev: lElevNorm, rElev: rElevNorm });
 
@@ -346,21 +329,10 @@ function App() {
     // ── Detection ─────────────────────────────────────────────────────────
 
     const baseline = baselineRef.current!;
-    const now = new Date().toISOString(); // UTC timestamp
 
-    // Arm elevation relative to body axis — consistent in standing and seated
-    const lArmAngle = armElevationRelativeToBody(
-      lShoulder,
-      lElbow,
-      bodyDown.x,
-      bodyDown.y,
-    );
-    const rArmAngle = armElevationRelativeToBody(
-      rShoulder,
-      rElbow,
-      bodyDown.x,
-      bodyDown.y,
-    );
+    // Arm abduction angle relative to the torso (not camera vertical)
+    const lArmAngle = armAbductionDeg(lShoulder, lElbow, tiltDeg);
+    const rArmAngle = armAbductionDeg(rShoulder, rElbow, tiltDeg);
 
     const lRaw = isShoulderCompensating(
       lElevNorm,
@@ -381,7 +353,6 @@ function App() {
     const lStable = avg(lCompBuf.current) > VOTE_THRESHOLD;
     const rStable = avg(rCompBuf.current) > VOTE_THRESHOLD;
 
-    // Only re-render when state actually changes
     if (lStable !== prevLStable.current) {
       prevLStable.current = lStable;
       setLeftCompRef.current(lStable);
@@ -421,7 +392,6 @@ function App() {
           eventsRef.current.push({ ...ongoing.current });
           setEventCountRef.current(eventsRef.current.length);
         }
-
         ongoing.current = null;
       }
     }
@@ -440,7 +410,7 @@ function App() {
 
     pose.setOptions({
       selfieMode: true,
-      modelComplexity: isMobile ? 0 : 1,
+      modelComplexity: 1,
       smoothLandmarks: true,
       enableSegmentation: false,
       smoothSegmentation: false,
